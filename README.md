@@ -1,20 +1,21 @@
 ### Simple Mini Database (SMDB)
 
 Simple-Mini-Database (smdb) is a library for a lightweight, flat-indexed database format.
-See usage examples in `tests/integration_test.rs`.
+See usage examples in `tests/integration_test.rs`. 
 
-## Binary Format Specification (BYK v01)
+### v0.3 Format:
+* **File header:** `0x42, 0x59, 0x4B, 0x03` (4 bytes)
 
-The database format is designed for O(1) access and is very simple:
+#### String names section (written twice: first for Rows, then for Columns):
+* **Count:** 4 bytes (`u32`)
+* **Entry format (repeated `Count` times):**
+  * **ID (Row or Col):** 4 bytes (`u32`)
+  * **NameLen:** 1 byte (`u8`)
+  * **String:** 0–255 bytes (UTF-8)
 
-1. **File Header**: 
-        Starts with `0x42594B` (Magic "BYK") followed by the Version byte (current: `0x02`).
-
-2. **Dictionaries**:
-        Stores row and column names as linear maps.
-
-3. **Data Cells**:
-        `col` (2 bytes) + `row` (2 bytes) + `data_payload` + `Data type` +`0xED656E64DE` (End marker).
-
-Fast, flat, and transparent.
-Licensed under MPL-2.0.
+#### Data cell header (repeated until EOF):
+* **Col:** 4 bytes (`u32`)
+* **Row:** 4 bytes (`u32`)
+* **TypeID:** 1 byte (`u8`)
+* **Data len:** 2 bytes (`u16`)
+* **Payload:** `Data len` bytes
