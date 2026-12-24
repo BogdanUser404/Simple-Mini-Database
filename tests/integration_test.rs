@@ -207,8 +207,8 @@ fn benchmark_smdb_performance_and_ram() {
 	for r in 0..rows {
 		for c in 0..cols {
 			let idx = Index {
-				row: r as u16,
-				col: c as u16,
+				row: r as u32,
+				col: c as u32,
 			};
 			db.write(idx, Value::Int64(r as i64)).unwrap();
 		}
@@ -248,8 +248,8 @@ fn benchmark_smdb_strings_ram() {
 	for r in 0..rows {
 		for c in 0..cols {
 			let idx = Index {
-				row: r as u16,
-				col: c as u16,
+				row: r as u32,
+				col: c as u32,
 			};
 			// Each string is a new allocation in the heap
 			db.write(idx, Value::String(Box::new(sample_text.to_string())))

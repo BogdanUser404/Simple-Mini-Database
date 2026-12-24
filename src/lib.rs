@@ -4,7 +4,6 @@
 use std::io::{Read, Write};
 
 /// Supported data types stored in the database.
-/// All variants (except Empty) are stored in the .sdb format with a type suffix.
 #[derive(Debug, PartialEq, Clone)]
 pub enum Value {
 	Empty,
@@ -22,7 +21,7 @@ pub enum Value {
 }
 
 impl Value {
-	/// Returns a unique type identifier for the .sdb v02 format.
+	/// Returns a unique type identifier for the .sdb v03 format.
 	fn type_id(&self) -> u8 {
 		match self {
 			Value::Empty => 0,
@@ -45,15 +44,15 @@ impl Value {
 		match tid {
 			1 => Value::String(Box::new(String::from_utf8_lossy(raw).to_string())),
 			2 => Value::Binary(Box::new(raw.to_vec())),
-			3 => Value::Int8(raw[0] as i8),
+			3 => Value::Int8(raw.first().copied().unwrap_or(0) as i8),
 			4 => Value::Int16(i16::from_be_bytes(raw.try_into().unwrap_or([0; 2]))),
 			5 => Value::Int32(i32::from_be_bytes(raw.try_into().unwrap_or([0; 4]))),
 			6 => Value::Int64(i64::from_be_bytes(raw.try_into().unwrap_or([0; 8]))),
-			7 => Value::Uint8(raw[0]),
+			7 => Value::Uint8(raw.first().copied().unwrap_or(0)),
 			8 => Value::Uint16(u16::from_be_bytes(raw.try_into().unwrap_or([0; 2]))),
 			9 => Value::Uint32(u32::from_be_bytes(raw.try_into().unwrap_or([0; 4]))),
 			10 => Value::Uint64(u64::from_be_bytes(raw.try_into().unwrap_or([0; 8]))),
-			11 => Value::Bool(raw[0] != 0),
+			11 => Value::Bool(raw.first().copied().unwrap_or(0) != 0),
 			_ => Value::Empty,
 		}
 	}
@@ -76,10 +75,10 @@ pub enum DataType {
 }
 
 /// A coordinate-based index (Row, Column) for database access.
-#[derive(Clone, Hash, Default, Copy, PartialEq)]
+#[derive(Clone, Hash, Default, Copy, PartialEq, Eq)]
 pub struct Index {
-	pub col: u16,
-	pub row: u16,
+	pub col: u32,
+	pub row: u32,
 }
 
 /// The core Database structure.
@@ -87,8 +86,8 @@ pub struct Index {
 pub struct Database {
 	data: Vec<Vec<Value>>,
 	_filepath: String,
-	row_names: Vec<(String, u16)>,
-	col_names: Vec<(String, u16)>,
+	row_names: Vec<(String, u32)>,
+	col_names: Vec<(String, u32)>,
 }
 
 /// Common interface for Database operations.
@@ -99,9 +98,9 @@ pub trait DataBase {
 	fn read(&self, index: Index, data_type: DataType) -> Option<Value>;
 	/// Marks a cell as Empty at the given Index.
 	fn delete(&mut self, index: Index);
-	/// Opens a .sdb file with .sdb v02 format validation.
+	/// Opens a .sdb file with .sdb v03 format validation.
 	fn open(path_to: &str) -> Self;
-	/// Persists the database to disk in the .sdb v02 format.
+	/// Persists the database to disk in the .sdb v03 format.
 	fn save(&self, path: &str) -> std::io::Result<()>;
 }
 
@@ -109,21 +108,23 @@ impl Database {
 	/// Resolves Row and Column names to an Index.
 	/// Automatically registers new names and assigns IDs.
 	pub fn get_id(&mut self, row_name: &str, col_name: &str) -> Index {
-		let row = self.row_names
+		let row = self
+			.row_names
 			.iter()
 			.find(|(n, _)| n == row_name)
 			.map(|(_, id)| *id)
 			.unwrap_or_else(|| {
-				let id = self.row_names.len() as u16;
+				let id = self.row_names.len() as u32;
 				self.row_names.push((row_name.to_string(), id));
 				id
 			});
-		let col = self.col_names
+		let col = self
+			.col_names
 			.iter()
 			.find(|(n, _)| n == col_name)
 			.map(|(_, id)| *id)
 			.unwrap_or_else(|| {
-				let id = self.col_names.len() as u16;
+				let id = self.col_names.len() as u32;
 				self.col_names.push((col_name.to_string(), id));
 				id
 			});
@@ -171,47 +172,59 @@ impl DataBase for Database {
 			let mut buf = Vec::new();
 			file.read_to_end(&mut buf).ok();
 
-			// Magic validation for .sdb v02
-			if buf.len() > 4 && &buf[0..4] == &[0x42, 0x59, 0x4B, 0x02] {
+			if buf.len() >= 4 && &buf[0..4] == &[0x42, 0x59, 0x4B, 0x03] {
 				let mut cur = 4;
-				for dict in vec![&mut rows, &mut cols] {
-					let count = u16::from_be_bytes([buf[cur], buf[cur + 1]]) as usize;
-					cur += 2;
+
+				'dicts: for dict in [&mut rows, &mut cols] {
+					if cur + 4 > buf.len() {
+						break 'dicts;
+					}
+					let count = u32::from_be_bytes(buf[cur..cur + 4].try_into().unwrap()) as usize;
+					cur += 4;
+
 					for _ in 0..count {
-						let id = u16::from_be_bytes([buf[cur], buf[cur + 1]]);
-						let len = buf[cur + 2] as usize;
-						let name = String::from_utf8_lossy(&buf[cur + 3..cur + 3 + len])
-							.to_string();
+						if cur + 5 > buf.len() {
+							break 'dicts;
+						}
+						let id = u32::from_be_bytes(buf[cur..cur + 4].try_into().unwrap());
+						let len = buf[cur + 4] as usize;
+						cur += 5;
+
+						if cur + len > buf.len() {
+							break 'dicts;
+						}
+						let name = String::from_utf8_lossy(&buf[cur..cur + len]).to_string();
 						dict.push((name, id));
-						cur += 3 + len;
+						cur += len;
 					}
 				}
 
-				let marker = [0xED, 0x65, 0x6E, 0x64, 0xDE];
-				while cur + 4 <= buf.len() {
-					let c = u16::from_be_bytes([buf[cur], buf[cur + 1]]) as usize;
-					let r = u16::from_be_bytes([buf[cur + 2], buf[cur + 3]]) as usize;
-					cur += 4;
+				while cur + 11 <= buf.len() {
+					let c = u32::from_be_bytes(buf[cur..cur + 4].try_into().unwrap()) as usize;
+					let r = u32::from_be_bytes(buf[cur + 4..cur + 8].try_into().unwrap()) as usize;
+					let tid = buf[cur + 8];
+					let payload_len =
+						u16::from_be_bytes(buf[cur + 9..cur + 11].try_into().unwrap()) as usize;
+					cur += 11;
 
-					if let Some(pos) = buf[cur..].windows(5).position(|w| w == marker) {
-						if r >= data.len() {
-							data.resize(r + 1, Vec::new());
-						}
-						if c >= data[r].len() {
-							data[r].resize(c + 1, Value::Empty);
-						}
-
-						let tid = buf[cur + pos - 1];
-						let raw_data = &buf[cur..cur + pos - 1];
-
-						data[r][c] = Value::from_parts(tid, raw_data);
-						cur += pos + 5;
-					} else {
+					if cur + payload_len > buf.len() {
 						break;
 					}
+
+					if r >= data.len() {
+						data.resize(r + 1, Vec::new());
+					}
+					if c >= data[r].len() {
+						data[r].resize(c + 1, Value::Empty);
+					}
+
+					let raw_data = &buf[cur..cur + payload_len];
+					data[r][c] = Value::from_parts(tid, raw_data);
+					cur += payload_len;
 				}
 			}
 		}
+
 		Database {
 			data,
 			_filepath: path_to.to_string(),
@@ -222,14 +235,16 @@ impl DataBase for Database {
 
 	fn save(&self, path: &str) -> std::io::Result<()> {
 		let mut file = std::fs::File::create(path)?;
-		file.write_all(&[0x42, 0x59, 0x4B, 0x02])?;
+		file.write_all(&[0x42, 0x59, 0x4B, 0x03])?;
 
-		for dict in &[&self.row_names, &self.col_names] {
-			file.write_all(&(dict.len() as u16).to_be_bytes())?;
-			for (name, id) in *dict {
+		for dict in [&self.row_names, &self.col_names] {
+			file.write_all(&(dict.len() as u32).to_be_bytes())?;
+			for (name, id) in dict {
 				file.write_all(&id.to_be_bytes())?;
-				file.write_all(&(name.len() as u8).to_be_bytes())?;
-				file.write_all(name.as_bytes())?;
+				let name_bytes = name.as_bytes();
+				let len = name_bytes.len().min(u8::MAX as usize);
+				file.write_all(&(len as u8).to_be_bytes())?;
+				file.write_all(&name_bytes[..len])?;
 			}
 		}
 
@@ -238,9 +253,6 @@ impl DataBase for Database {
 				if matches!(val, Value::Empty) {
 					continue;
 				}
-
-				file.write_all(&(c_idx as u16).to_be_bytes())?;
-				file.write_all(&(r_idx as u16).to_be_bytes())?;
 
 				let b = match val {
 					Value::String(s) => s.as_bytes().to_vec(),
@@ -254,11 +266,21 @@ impl DataBase for Database {
 					Value::Uint32(u) => u.to_be_bytes().to_vec(),
 					Value::Uint64(u) => u.to_be_bytes().to_vec(),
 					Value::Bool(b) => vec![if *b { 1 } else { 0 }],
-					_ => vec![],
+					Value::Empty => unreachable!(),
 				};
-				file.write_all(&b)?;
+
+				let payload_len: u16 = b.len().try_into().map_err(|_| {
+					std::io::Error::new(
+						std::io::ErrorKind::InvalidData,
+						"Cell payload exceeds 65535 bytes",
+					)
+				})?;
+
+				file.write_all(&(c_idx as u32).to_be_bytes())?;
+				file.write_all(&(r_idx as u32).to_be_bytes())?;
 				file.write_all(&[val.type_id()])?;
-				file.write_all(&[0xED, 0x65, 0x6E, 0x64, 0xDE])?;
+				file.write_all(&payload_len.to_be_bytes())?;
+				file.write_all(&b)?;
 			}
 		}
 		Ok(())
